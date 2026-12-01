@@ -107,5 +107,9 @@ export function createSound() {
         }, idx * 90);
       });
     },
+
+    gameWon() {
+      this.win();
+    },
   };
 }

@@ -17,7 +17,8 @@ function init() {
   const params = new URLSearchParams(window.location.search);
   const shotName = params.get('shot');
   const seedParam = params.get('seed');
-  const seed = seedParam !== null ? parseInt(seedParam, 10) : Math.floor(Math.random() * 1000000);
+  const seedNum = seedParam !== null && seedParam !== '' ? parseInt(seedParam, 10) : NaN;
+  const seed = !isNaN(seedNum) ? seedNum : Math.floor(Math.random() * 1000000);
   
   const random = createRandom(seed);
   const world = createWorld(random);
@@ -26,6 +27,7 @@ function init() {
   const sound = createSound();
 
   let screen = SCREENS.TITLE;
+  let prevScreen = SCREENS.TITLE;
   let best = parseInt(localStorage.getItem(STORAGE_KEY) || '0', 10);
   let audioStarted = false;
 
@@ -37,9 +39,10 @@ function init() {
 
   function changeScreen(newScreen) {
     if (screen === newScreen) return;
+    prevScreen = screen;
     screen = newScreen;
     if (screen === SCREENS.TITLE) announce("Title screen. Press space to start.");
-    else if (screen === SCREENS.PLAY) announce("Game started.");
+    else if (screen === SCREENS.PLAY) announce(prevScreen === SCREENS.PAUSED ? "Game resumed." : "Game started.");
     else if (screen === SCREENS.PAUSED) announce("Game paused.");
     else if (screen === SCREENS.OVER) {
       const win = world.state.isWin;

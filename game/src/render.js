@@ -11,6 +11,20 @@ export const SCREENS = {
 export function createRenderer(canvas) {
   const ctx = canvas.getContext('2d');
 
+  function drawRoundedRect(ctx, x, y, w, h, r = 6) {
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.lineTo(x + w - r, y);
+    ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+    ctx.lineTo(x + w, y + h - r);
+    ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+    ctx.lineTo(x + r, y + h);
+    ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+    ctx.lineTo(x, y + r);
+    ctx.quadraticCurveTo(x, y, x + r, y);
+    ctx.closePath();
+  }
+
   // Pre-generate star field for night sky
   const stars = [];
   let starRng = 98765;
@@ -191,7 +205,7 @@ export function createRenderer(canvas) {
       ctx.arc(b.x, b.y - 2, flameR, 0, Math.PI * 2);
       ctx.fill();
 
-      ctx.fillStyle = '#ffe082';
+      ctx.fillStyle = '#fff176';
       ctx.beginPath();
       ctx.arc(b.x, b.y - 3, flameR * 0.5, 0, Math.PI * 2);
       ctx.fill();
@@ -218,7 +232,7 @@ export function createRenderer(canvas) {
     ctx.restore();
   }
 
-  function drawWolf(wolf) {
+  function drawWolf(wolf, isNight = false) {
     if (!wolf.active) return;
     ctx.save();
 
@@ -228,10 +242,16 @@ export function createRenderer(canvas) {
     const radius = isAlpha ? wolf.radius + 2 : wolf.radius;
 
     // Body
-    ctx.fillStyle = bodyColor;
+    ctx.fillStyle = isNight ? '#90a4ae' : bodyColor;
     ctx.beginPath();
     ctx.arc(wolf.x, wolf.y, radius, 0, Math.PI * 2);
     ctx.fill();
+
+    if (isNight) {
+      ctx.strokeStyle = isAlpha ? '#ff5252' : '#ffb74d';
+      ctx.lineWidth = 3;
+      ctx.stroke();
+    }
 
     // Ears
     ctx.fillStyle = '#212121';
@@ -241,11 +261,16 @@ export function createRenderer(canvas) {
     ctx.fill();
 
     // Eyes
-    ctx.fillStyle = eyeColor;
+    ctx.fillStyle = isNight ? '#ffea00' : eyeColor;
+    if (isNight) {
+      ctx.shadowColor = '#ff3d00';
+      ctx.shadowBlur = 14;
+    }
     ctx.beginPath();
-    ctx.arc(wolf.x - 4, wolf.y - 3, 2.5, 0, Math.PI * 2);
-    ctx.arc(wolf.x + 4, wolf.y - 3, 2.5, 0, Math.PI * 2);
+    ctx.arc(wolf.x - 4, wolf.y - 3, isNight ? 4 : 2.5, 0, Math.PI * 2);
+    ctx.arc(wolf.x + 4, wolf.y - 3, isNight ? 4 : 2.5, 0, Math.PI * 2);
     ctx.fill();
+    ctx.shadowBlur = 0;
 
     // Health bar if damaged
     if (wolf.hp < wolf.maxHp && wolf.hp > 0) {
@@ -262,7 +287,7 @@ export function createRenderer(canvas) {
     ctx.restore();
   }
 
-  function drawMara(mara) {
+  function drawMara(mara, isNight = false) {
     ctx.save();
 
     // Hood / Body
@@ -272,8 +297,8 @@ export function createRenderer(canvas) {
     ctx.fill();
 
     // Cloak outline if crafted
-    if (mara.hasCloak) {
-      ctx.strokeStyle = '#d4a373';
+    if (mara.hasCloak || isNight) {
+      ctx.strokeStyle = isNight ? '#ffcc80' : '#d4a373';
       ctx.lineWidth = 3;
       ctx.stroke();
     }
@@ -332,49 +357,18 @@ export function createRenderer(canvas) {
     if (!state.isNight) return;
 
     ctx.save();
-    // Night darkness mask
-    ctx.fillStyle = 'rgba(5, 7, 20, 0.88)';
-
-    // Use offscreen compositing to cut campfire light circles
-    ctx.save();
+    // Night darkness mask over background/ground/nodes/buildings
+    ctx.fillStyle = 'rgba(6, 8, 22, 0.84)';
     ctx.fillRect(0, 0, CONFIG.CANVAS_WIDTH, CONFIG.CANVAS_HEIGHT);
 
-    ctx.globalCompositeOperation = 'destination-out';
-
-    // Campfire light
-    for (const b of state.buildings) {
-      if (b.active && b.type === 'campfire') {
-        const grad = ctx.createRadialGradient(b.x, b.y, 10, b.x, b.y, b.lightRadius);
-        grad.addColorStop(0, 'rgba(0, 0, 0, 1.0)');
-        grad.addColorStop(0.7, 'rgba(0, 0, 0, 0.85)');
-        grad.addColorStop(1, 'rgba(0, 0, 0, 0)');
-        ctx.fillStyle = grad;
-        ctx.beginPath();
-        ctx.arc(b.x, b.y, b.lightRadius, 0, Math.PI * 2);
-        ctx.fill();
-      }
-    }
-
-    // Small light around Mara if torch
-    if (state.mara.hasTorch) {
-      const grad = ctx.createRadialGradient(state.mara.x, state.mara.y, 5, state.mara.x, state.mara.y, 70);
-      grad.addColorStop(0, 'rgba(0, 0, 0, 1.0)');
-      grad.addColorStop(1, 'rgba(0, 0, 0, 0)');
-      ctx.fillStyle = grad;
-      ctx.beginPath();
-      ctx.arc(state.mara.x, state.mara.y, 70, 0, Math.PI * 2);
-      ctx.fill();
-    }
-
-    ctx.restore();
-
-    // Warm glow overlay inside campfire light
+    // Warm campfire glows
     ctx.globalCompositeOperation = 'lighter';
     for (const b of state.buildings) {
       if (b.active && b.type === 'campfire') {
         const grad = ctx.createRadialGradient(b.x, b.y, 10, b.x, b.y, b.lightRadius);
-        grad.addColorStop(0, 'rgba(255, 152, 0, 0.25)');
-        grad.addColorStop(1, 'rgba(255, 152, 0, 0)');
+        grad.addColorStop(0, 'rgba(255, 140, 20, 0.45)');
+        grad.addColorStop(0.5, 'rgba(255, 110, 0, 0.2)');
+        grad.addColorStop(1, 'rgba(255, 90, 0, 0)');
         ctx.fillStyle = grad;
         ctx.beginPath();
         ctx.arc(b.x, b.y, b.lightRadius, 0, Math.PI * 2);
@@ -382,6 +376,16 @@ export function createRenderer(canvas) {
       }
     }
 
+    // Torch light for Mara if she has torch
+    if (state.mara.hasTorch) {
+      const grad = ctx.createRadialGradient(state.mara.x, state.mara.y, 5, state.mara.x, state.mara.y, 75);
+      grad.addColorStop(0, 'rgba(255, 160, 30, 0.5)');
+      grad.addColorStop(1, 'rgba(255, 100, 0, 0)');
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.arc(state.mara.x, state.mara.y, 75, 0, Math.PI * 2);
+      ctx.fill();
+    }
     ctx.restore();
   }
 
@@ -390,9 +394,11 @@ export function createRenderer(canvas) {
 
     // Top-Left Status Box
     ctx.fillStyle = 'rgba(0, 0, 0, 0.65)';
-    ctx.fillRect(16, 16, 260, 95);
+    drawRoundedRect(ctx, 16, 16, 260, 95, 8);
+    ctx.fill();
     ctx.strokeStyle = 'rgba(255, 255, 255, 0.2)';
-    ctx.strokeRect(16, 16, 260, 95);
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
 
     // Day & Time
     const hours = Math.floor(6 + (state.clockTime / 120) * 24) % 24;
@@ -408,23 +414,23 @@ export function createRenderer(canvas) {
     ctx.fillStyle = '#ef5350';
     ctx.fillText('HP', 28, 62);
     ctx.fillStyle = 'rgba(255, 255, 255, 0.2)';
-    ctx.fillRect(58, 52, 140, 12);
+    ctx.fillRect(88, 52, 110, 12);
     ctx.fillStyle = '#ef5350';
     const hpRatio = Math.max(0, state.mara.health / state.mara.maxHealth);
-    ctx.fillRect(58, 52, 140 * hpRatio, 12);
+    ctx.fillRect(88, 52, 110 * hpRatio, 12);
     ctx.fillStyle = '#ffffff';
-    ctx.fillText(`${Math.ceil(state.mara.health)}/${state.mara.maxHealth}`, 206, 62);
+    ctx.fillText(`${Math.ceil(state.mara.health)}/${state.mara.maxHealth}`, 204, 62);
 
     // Hunger Bar
     ctx.fillStyle = '#ffa726';
     ctx.fillText('FOOD', 28, 88);
     ctx.fillStyle = 'rgba(255, 255, 255, 0.2)';
-    ctx.fillRect(58, 78, 140, 12);
+    ctx.fillRect(88, 78, 110, 12);
     ctx.fillStyle = '#ffa726';
     const hungerRatio = Math.max(0, state.mara.hunger / state.mara.maxHunger);
-    ctx.fillRect(58, 78, 140 * hungerRatio, 12);
+    ctx.fillRect(88, 78, 110 * hungerRatio, 12);
     ctx.fillStyle = '#ffffff';
-    ctx.fillText(`${Math.ceil(state.mara.hunger)}/100`, 206, 88);
+    ctx.fillText(`${Math.ceil(state.mara.hunger)}/100`, 204, 88);
 
     // Warning text under HUD
     if (state.clockTime >= 63 && state.clockTime < 75) {
@@ -455,10 +461,11 @@ export function createRenderer(canvas) {
       const tw = ctx.measureText(text).width + 16;
       ix -= tw;
       ctx.fillStyle = 'rgba(0, 0, 0, 0.65)';
-      ctx.fillRect(ix, 16, tw, 28);
+      drawRoundedRect(ctx, ix, 16, tw, 28, 6);
+      ctx.fill();
       ctx.strokeStyle = it.color;
       ctx.lineWidth = 2;
-      ctx.strokeRect(ix, 16, tw, 28);
+      ctx.stroke();
 
       ctx.fillStyle = '#ffffff';
       ctx.textAlign = 'center';
@@ -468,7 +475,8 @@ export function createRenderer(canvas) {
 
     // Bottom Objective Line
     ctx.fillStyle = 'rgba(0, 0, 0, 0.7)';
-    ctx.fillRect(CONFIG.CANVAS_WIDTH / 2 - 320, CONFIG.CANVAS_HEIGHT - 46, 640, 32);
+    drawRoundedRect(ctx, CONFIG.CANVAS_WIDTH / 2 - 320, CONFIG.CANVAS_HEIGHT - 46, 640, 32, 8);
+    ctx.fill();
     ctx.fillStyle = '#e0e0e0';
     ctx.font = '14px sans-serif';
     ctx.textAlign = 'center';
@@ -489,10 +497,11 @@ export function createRenderer(canvas) {
     // Toast message
     if (state.toast.message) {
       ctx.fillStyle = 'rgba(20, 20, 30, 0.9)';
-      ctx.fillRect(CONFIG.CANVAS_WIDTH / 2 - 250, CONFIG.CANVAS_HEIGHT - 95, 500, 36);
+      drawRoundedRect(ctx, CONFIG.CANVAS_WIDTH / 2 - 250, CONFIG.CANVAS_HEIGHT - 95, 500, 36, 8);
+      ctx.fill();
       ctx.strokeStyle = '#ffd54f';
       ctx.lineWidth = 1.5;
-      ctx.strokeRect(CONFIG.CANVAS_WIDTH / 2 - 250, CONFIG.CANVAS_HEIGHT - 95, 500, 36);
+      ctx.stroke();
 
       ctx.fillStyle = '#ffd54f';
       ctx.font = 'bold 14px sans-serif';
@@ -692,6 +701,29 @@ export function createRenderer(canvas) {
     // 2. Ground & Pond
     drawGround(state.pond);
 
+    // Night ambient shadow & campfire ground glow if night
+    if (state.isNight) {
+      ctx.save();
+      ctx.fillStyle = 'rgba(10, 14, 32, 0.75)';
+      ctx.fillRect(0, 0, CONFIG.CANVAS_WIDTH, CONFIG.CANVAS_HEIGHT);
+
+      ctx.globalCompositeOperation = 'screen';
+      for (const b of state.buildings) {
+        if (b.active && b.type === 'campfire') {
+          const grad = ctx.createRadialGradient(b.x, b.y, 8, b.x, b.y, b.lightRadius);
+          grad.addColorStop(0, 'rgba(255, 190, 60, 0.9)');
+          grad.addColorStop(0.4, 'rgba(255, 120, 15, 0.5)');
+          grad.addColorStop(0.8, 'rgba(255, 60, 0, 0.2)');
+          grad.addColorStop(1, 'rgba(255, 30, 0, 0)');
+          ctx.fillStyle = grad;
+          ctx.beginPath();
+          ctx.arc(b.x, b.y, b.lightRadius, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+      ctx.restore();
+    }
+
     // 3. Render Entities (Nodes, Buildings, Wolves, Mara) in depth order (sorted by Y)
     const entities = [];
     for (const n of state.nodes) if (n.active && n.units > 0) entities.push({ type: 'node', y: n.y, obj: n });
@@ -704,12 +736,23 @@ export function createRenderer(canvas) {
     for (const ent of entities) {
       if (ent.type === 'node') drawNode(ent.obj);
       else if (ent.type === 'building') drawBuilding(ent.obj, state.clockTime);
-      else if (ent.type === 'wolf') drawWolf(ent.obj);
-      else if (ent.type === 'mara') drawMara(ent.obj);
+      else if (ent.type === 'wolf') drawWolf(ent.obj, state.isNight);
+      else if (ent.type === 'mara') drawMara(ent.obj, state.isNight);
     }
 
-    // 4. Night Lighting Overlay
-    drawNightLight(state);
+    // 4. Torch light overlay for Mara if she has torch at night
+    if (state.isNight && state.mara.hasTorch) {
+      ctx.save();
+      ctx.globalCompositeOperation = 'screen';
+      const grad = ctx.createRadialGradient(state.mara.x, state.mara.y, 5, state.mara.x, state.mara.y, 85);
+      grad.addColorStop(0, 'rgba(255, 200, 80, 0.5)');
+      grad.addColorStop(1, 'rgba(255, 120, 0, 0)');
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.arc(state.mara.x, state.mara.y, 85, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
 
     // 5. HUD & Objectives
     drawHUD(state);

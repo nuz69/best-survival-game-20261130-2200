@@ -10,7 +10,7 @@ export function createInput(canvas) {
     const key = e.key;
 
     // Prevent scrolling / default browser actions for game keys
-    if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', ' ', 'Tab', 'e', 'E', 'q', 'Q', 'p', 'P', '1', '2', '3'].includes(key)) {
+    if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', ' ', 'Tab', 'e', 'E', 'q', 'Q', 'p', 'P', 'Escape', '1', '2', '3'].includes(key)) {
       e.preventDefault();
     }
 
@@ -28,7 +28,7 @@ export function createInput(canvas) {
         pendingActions |= ACTIONS.SWING | ACTIONS.CONFIRM;
       } else if (key === 'q' || key === 'Q') {
         pendingActions |= ACTIONS.EAT;
-      } else if (key === 'p' || key === 'P') {
+      } else if (key === 'p' || key === 'P' || key === 'Escape') {
         pendingActions |= ACTIONS.PAUSE;
       }
     }
@@ -108,5 +108,8 @@ export function createInput(canvas) {
     isGatherHeld,
     pollActions,
     destroy,
+    get dir() { return getDirection(); },
+    get gather() { return isGatherHeld(); },
+    actions: pollActions,
   };
 }
