@@ -1,90 +1,112 @@
-// Keyboard and pointer input. Held keys give a 2D steering direction; one-shot presses
-// (start/restart, pause, gather, swing, eat, build) are queued as bit flags and taken once by
-// the loop, so a press between two frames is never lost and never counted twice.
+// User Input Manager for MARA — Last Light on Ember Isle
+import { ACTIONS } from './config.js';
 
-export const ACTION_CONFIRM = 1;
-export const ACTION_PAUSE = 2;
-export const ACTION_GATHER = 4;
-export const ACTION_SWING = 8;
-export const ACTION_EAT = 16;
-export const ACTION_BUILD_FIRE = 32;
-export const ACTION_BUILD_SHELTER = 64;
-export const ACTION_BUILD_TORCH = 128;
+export function createInput(canvas) {
+  const keysDown = new Set();
+  let pendingActions = 0;
+  let isPointerGathering = false;
 
-const UP = new Set(['ArrowUp', 'KeyW']);
-const DOWN = new Set(['ArrowDown', 'KeyS']);
-const LEFT = new Set(['ArrowLeft', 'KeyA']);
-const RIGHT = new Set(['ArrowRight', 'KeyD']);
-const CONFIRM = new Set(['Space', 'Enter']);
-const PAUSE = new Set(['KeyP', 'Escape']);
+  function onKeyDown(e) {
+    const key = e.key;
 
-export function createInput(target) {
-  let up = false;
-  let down = false;
-  let left = false;
-  let right = false;
-  let gatherHeld = false;
-  let actions = 0;
+    // Prevent scrolling / default browser actions for game keys
+    if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', ' ', 'Tab', 'e', 'E', 'q', 'Q', 'p', 'P', '1', '2', '3'].includes(key)) {
+      e.preventDefault();
+    }
 
-  function press(code) {
-    if (UP.has(code)) up = true;
-    else if (DOWN.has(code)) down = true;
-    else if (LEFT.has(code)) left = true;
-    else if (RIGHT.has(code)) right = true;
-    else if (CONFIRM.has(code)) actions |= ACTION_CONFIRM | ACTION_SWING;
-    else if (PAUSE.has(code)) actions |= ACTION_PAUSE;
-    else if (code === 'KeyE') gatherHeld = true;
-    else if (code === 'KeyQ') actions |= ACTION_EAT;
-    else if (code === 'Digit1') actions |= ACTION_BUILD_FIRE;
-    else if (code === 'Digit2') actions |= ACTION_BUILD_SHELTER;
-    else if (code === 'Digit3') actions |= ACTION_BUILD_TORCH;
-    else return false;
-    return true;
+    if (!keysDown.has(key)) {
+      keysDown.add(key);
+
+      // Trigger one-shot actions on initial keypress
+      if (key === '1') {
+        pendingActions |= ACTIONS.BUILD_CAMPFIRE;
+      } else if (key === '2') {
+        pendingActions |= ACTIONS.BUILD_SHELTER;
+      } else if (key === '3') {
+        pendingActions |= ACTIONS.BUILD_TORCH;
+      } else if (key === ' ') {
+        pendingActions |= ACTIONS.SWING | ACTIONS.CONFIRM;
+      } else if (key === 'q' || key === 'Q') {
+        pendingActions |= ACTIONS.EAT;
+      } else if (key === 'p' || key === 'P') {
+        pendingActions |= ACTIONS.PAUSE;
+      }
+    }
   }
 
-  function release(code) {
-    if (UP.has(code)) up = false;
-    else if (DOWN.has(code)) down = false;
-    else if (LEFT.has(code)) left = false;
-    else if (RIGHT.has(code)) right = false;
-    else if (code === 'KeyE') gatherHeld = false;
+  function onKeyUp(e) {
+    keysDown.delete(e.key);
   }
 
-  window.addEventListener('keydown', (event) => {
-    if (press(event.code)) event.preventDefault();
-  });
-  window.addEventListener('keyup', (event) => {
-    release(event.code);
-  });
-  // A key released while the tab is hidden never sends keyup: let go of everything on blur.
-  window.addEventListener('blur', () => {
-    up = false;
-    down = false;
-    left = false;
-    right = false;
-    gatherHeld = false;
-  });
-  target.addEventListener('pointerdown', () => {
-    actions |= ACTION_CONFIRM;
-  });
+  function onPointerDown(e) {
+    isPointerGathering = true;
+    // Mouse click / touch tap triggers swing & confirm for starting/resuming
+    pendingActions |= ACTIONS.CONFIRM | ACTIONS.SWING;
+  }
+
+  function onPointerUp() {
+    isPointerGathering = false;
+  }
+
+  function onPointerCancel() {
+    isPointerGathering = false;
+  }
+
+  if (typeof window !== 'undefined') {
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+  }
+
+  if (canvas) {
+    canvas.addEventListener('pointerdown', onPointerDown);
+    canvas.addEventListener('pointerup', onPointerUp);
+    canvas.addEventListener('pointercancel', onPointerCancel);
+  }
+
+  function getDirection() {
+    let dx = 0;
+    let dy = 0;
+
+    if (keysDown.has('w') || keysDown.has('W') || keysDown.has('ArrowUp')) dy -= 1;
+    if (keysDown.has('s') || keysDown.has('S') || keysDown.has('ArrowDown')) dy += 1;
+    if (keysDown.has('a') || keysDown.has('A') || keysDown.has('ArrowLeft')) dx -= 1;
+    if (keysDown.has('d') || keysDown.has('D') || keysDown.has('ArrowRight')) dx += 1;
+
+    if (dx !== 0 && dy !== 0) {
+      const invLen = 1 / Math.hypot(dx, dy);
+      dx *= invLen;
+      dy *= invLen;
+    }
+
+    return { dx, dy };
+  }
+
+  function isGatherHeld() {
+    return keysDown.has('e') || keysDown.has('E') || isPointerGathering;
+  }
+
+  function pollActions() {
+    const actions = pendingActions;
+    pendingActions = 0;
+    return actions;
+  }
+
+  function destroy() {
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+    }
+    if (canvas) {
+      canvas.removeEventListener('pointerdown', onPointerDown);
+      canvas.removeEventListener('pointerup', onPointerUp);
+      canvas.removeEventListener('pointercancel', onPointerCancel);
+    }
+  }
 
   return {
-    /** Normalised {x, y} steering: -1..1 each way, 0 for neither or both. */
-    direction() {
-      const x = (right ? 1 : 0) - (left ? 1 : 0);
-      const y = (down ? 1 : 0) - (up ? 1 : 0);
-      if (x === 0 && y === 0) return { x: 0, y: 0 };
-      const len = Math.hypot(x, y);
-      return { x: x / len, y: y / len };
-    },
-    gatherHeld() {
-      return gatherHeld;
-    },
-    /** The one-shot presses since the last call, as ACTION_* flags. */
-    takeActions() {
-      const taken = actions;
-      actions = 0;
-      return taken;
-    },
+    getDirection,
+    isGatherHeld,
+    pollActions,
+    destroy,
   };
 }

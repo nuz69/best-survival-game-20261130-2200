@@ -1,521 +1,754 @@
-// The game's rules and state, with no drawing and no browser in it: Mara, the island's
-// gather nodes, the wolves, the buildings, the day/night clock, hunger and health.
-// step() advances one fixed step and returns what happened as bit flags, so the caller can
-// react without the world knowing about screens or sound. Nothing here allocates after
-// createWorld returns.
-import {
-  BERRY_FOOD, BUILD, CLOAK_BONUS, CLOAK_PELTS, CYCLE, DAWN_NOTES, DAY_LENGTH,
-  DAY_SHARE, FIELD, NODES, PLAYER, POOL_BUILDINGS, POOL_NODES, POOL_WOLVES,
-  WIN_DAY, WOLF,
-} from './config.js';
+// Pure game simulation logic for MARA — Last Light on Ember Isle
+// Manages world state, clock, gathering, building, wolves, hunger, and win/loss rules
 
-export const EVENT_HIT = 1;
-export const EVENT_GATHER = 2;
-export const EVENT_OVER = 4;
-export const EVENT_BUILD = 8;
-export const EVENT_EAT = 16;
-export const EVENT_WIN = 32;
-export const EVENT_DAWN = 64;
-export const EVENT_WOLF_KILL = 128;
-export const EVENT_HOWL = 256;
+import { CONFIG, EVENTS } from './config.js';
 
-export const NODE_TREE = 0;
-export const NODE_ROCK = 1;
-export const NODE_BUSH = 2;
-export const NODE_TUFT = 3;
+export function createWorld(randomFn) {
+  const rng = typeof randomFn === 'function' ? randomFn : () => Math.random();
 
-const NODE_DEFS = [NODES.tree, NODES.rock, NODES.bush, NODES.tuft];
-const POND = { x: 980, y: 170, r: 92 };
-const MARGIN = 24;
+  // Object Pools
+  const nodePool = Array.from({ length: CONFIG.MAX_NODES }, (_, i) => ({
+    active: false,
+    id: i,
+    type: '',
+    x: 0,
+    y: 0,
+    units: 0,
+    maxYield: 0,
+    regrowTimer: 0,
+    regrowTime: 0,
+    phase: 0,
+    radius: 16,
+  }));
 
-function dist(ax, ay, bx, by) {
-  return Math.hypot(ax - bx, ay - by);
-}
+  const buildingPool = Array.from({ length: CONFIG.MAX_BUILDINGS }, (_, i) => ({
+    active: false,
+    id: i,
+    type: '',
+    x: 0,
+    y: 0,
+    lightRadius: 0,
+  }));
 
-export function createWorld(random) {
-  const player = {
-    x: 0, y: 0, facing: 0, health: PLAYER.maxHealth, maxHealth: PLAYER.maxHealth,
-    hunger: PLAYER.maxHunger, invulnerable: 0, swingTimer: 0, swingAnim: 0,
-    hasTorch: false, cloak: false,
-  };
-  const inv = { wood: 0, stone: 0, berries: 0, fiber: 0, pelts: 0 };
-  const nodes = [];
-  for (let i = 0; i < POOL_NODES; i += 1) {
-    nodes.push({ active: false, kind: NODE_TREE, x: 0, y: 0, amount: 0, regrow: 0, phase: 0 });
-  }
-  const wolves = [];
-  for (let i = 0; i < POOL_WOLVES; i += 1) {
-    wolves.push({ active: false, x: 0, y: 0, hp: WOLF.hp, flee: 0, biteTimer: 0, phase: 0, delay: 0, alpha: false });
-  }
-  const buildings = [];
-  for (let i = 0; i < POOL_BUILDINGS; i += 1) {
-    buildings.push({ active: false, kind: 'campfire', x: 0, y: 0, lit: false });
-  }
-  const notes = ['', '', ''];
+  const wolfPool = Array.from({ length: CONFIG.MAX_WOLVES }, (_, i) => ({
+    active: false,
+    id: i,
+    isAlpha: false,
+    x: 0,
+    y: 0,
+    hp: 0,
+    maxHp: 0,
+    speed: 0,
+    radius: CONFIG.WOLF_RADIUS,
+    sniffTimer: 0,
+    fleeTimer: 0,
+    state: 'sniff',
+  }));
+
+  // Game State
   const state = {
-    player, inv, nodes, wolves, buildings, notes, noteCount: 0,
-    day: 1, time: 10, elapsed: 0, gathered: 0, wolvesKilled: 0, built: 0,
-    over: null, overReason: '', toast: '', toastTimer: 0,
-    gatherTarget: null, gatherProgress: 0, nightSpawned: false, duskWarned: false, won: false,
+    mara: {
+      x: CONFIG.MARA_START_X,
+      y: CONFIG.MARA_START_Y,
+      radius: CONFIG.MARA_RADIUS,
+      facingX: 1,
+      facingY: 0,
+      health: CONFIG.MARA_MAX_HEALTH,
+      maxHealth: CONFIG.MARA_MAX_HEALTH,
+      hunger: CONFIG.MARA_MAX_HUNGER,
+      maxHunger: CONFIG.MARA_MAX_HUNGER,
+      hasTorch: false,
+      hasCloak: false,
+      invulnerableTimer: 0,
+      swingCooldown: 0,
+      isSwinging: false,
+      swingTimer: 0,
+      gatheringNode: null,
+      gatherProgress: 0,
+      inventory: {
+        wood: 0,
+        stone: 0,
+        berries: 0,
+        fiber: 0,
+        pelts: 0,
+      },
+    },
+    clockTime: 0, // 0..120
+    dayNumber: 1,
+    isNight: false,
+    nodes: nodePool,
+    buildings: buildingPool,
+    wolves: wolfPool,
+    daysSurvived: 0,
+    unitsGathered: 0,
+    wolvesDrivenOff: 0,
+    thingsBuilt: 0,
+    journal: [],
+    toast: {
+      message: '',
+      timer: 0,
+    },
+    isGameOver: false,
+    isWin: false,
+    lossReason: '', // 'wolves' | 'hunger'
+    pond: {
+      x: CONFIG.POND_X,
+      y: CONFIG.POND_Y,
+      radius: CONFIG.POND_RADIUS,
+    },
   };
 
-  function scatterNodes() {
-    let placed = 0;
-    for (let kind = 0; kind < NODE_DEFS.length; kind += 1) {
-      for (let n = 0; n < NODE_DEFS[kind].count; n += 1) {
-        const node = nodes[placed];
-        placed += 1;
-        node.active = true;
-        node.kind = kind;
-        node.amount = NODE_DEFS[kind].yield;
-        node.regrow = 0;
-        node.phase = random() * Math.PI * 2;
-        // Keep clear of the pond and of Mara's starting clearing.
-        let x = 0;
-        let y = 0;
-        for (let tries = 0; tries < 20; tries += 1) {
-          x = MARGIN + 40 + random() * (FIELD.width - 2 * (MARGIN + 40));
-          y = MARGIN + 40 + random() * (FIELD.height - 2 * (MARGIN + 40));
-          if (dist(x, y, POND.x, POND.y) > POND.r + 50 && dist(x, y, 300, 380) > 120) break;
-        }
-        node.x = x;
-        node.y = y;
+  const pond = {
+    x: CONFIG.POND_X,
+    y: CONFIG.POND_Y,
+    radius: CONFIG.POND_RADIUS,
+  };
+
+  function resolvePondCollision(entity, radius) {
+    const dx = entity.x - pond.x;
+    const dy = entity.y - pond.y;
+    const dist = Math.hypot(dx, dy);
+    const minDist = pond.radius + radius;
+    if (dist < minDist) {
+      if (dist === 0) {
+        entity.x = pond.x + minDist;
+        entity.y = pond.y;
+      } else {
+        entity.x = pond.x + (dx / dist) * minDist;
+        entity.y = pond.y + (dy / dist) * minDist;
       }
     }
-    for (let i = placed; i < nodes.length; i += 1) nodes[i].active = false;
+  }
+
+  function clampToBounds(entity, radius) {
+    entity.x = Math.max(radius, Math.min(CONFIG.CANVAS_WIDTH - radius, entity.x));
+    entity.y = Math.max(radius, Math.min(CONFIG.CANVAS_HEIGHT - radius, entity.y));
+  }
+
+  function setToast(message, duration = 3.0) {
+    state.toast.message = message;
+    state.toast.timer = duration;
+  }
+
+  function spawnWolves(dayNum) {
+    for (const w of wolfPool) w.active = false;
+
+    const count = Math.min(1 + dayNum, CONFIG.MAX_WOLVES);
+    const baseSpeed = Math.min(
+      CONFIG.WOLF_BASE_SPEED + CONFIG.WOLF_SPEED_PER_NIGHT * (dayNum - 1),
+      CONFIG.WOLF_MAX_SPEED
+    );
+
+    for (let i = 0; i < count; i++) {
+      const wolf = wolfPool[i];
+      wolf.active = true;
+      const isAlpha = (dayNum >= 2 && i === 0);
+      wolf.isAlpha = isAlpha;
+      wolf.maxHp = isAlpha ? CONFIG.WOLF_HP_ALPHA : CONFIG.WOLF_HP_NORMAL;
+      wolf.hp = wolf.maxHp;
+      wolf.speed = baseSpeed + (isAlpha ? CONFIG.WOLF_ALPHA_SPEED_BONUS : 0);
+      wolf.sniffTimer = CONFIG.WOLF_SNIFF_TIME;
+      wolf.fleeTimer = 0;
+      wolf.state = 'sniff';
+
+      const side = Math.floor(rng() * 4);
+      if (side === 0) {
+        wolf.x = rng() * CONFIG.CANVAS_WIDTH;
+        wolf.y = -40;
+      } else if (side === 1) {
+        wolf.x = rng() * CONFIG.CANVAS_WIDTH;
+        wolf.y = CONFIG.CANVAS_HEIGHT + 40;
+      } else if (side === 2) {
+        wolf.x = -40;
+        wolf.y = rng() * CONFIG.CANVAS_HEIGHT;
+      } else {
+        wolf.x = CONFIG.CANVAS_WIDTH + 40;
+        wolf.y = rng() * CONFIG.CANVAS_HEIGHT;
+      }
+    }
+  }
+
+  function populateNodes() {
+    for (const n of nodePool) n.active = false;
+
+    let index = 0;
+    const types = [
+      { spec: CONFIG.RESOURCE_TYPES.PINE, count: CONFIG.RESOURCE_TYPES.PINE.count },
+      { spec: CONFIG.RESOURCE_TYPES.ROCK, count: CONFIG.RESOURCE_TYPES.ROCK.count },
+      { spec: CONFIG.RESOURCE_TYPES.BERRY, count: CONFIG.RESOURCE_TYPES.BERRY.count },
+      { spec: CONFIG.RESOURCE_TYPES.GRASS, count: CONFIG.RESOURCE_TYPES.GRASS.count },
+    ];
+
+    for (const entry of types) {
+      for (let c = 0; c < entry.count; c++) {
+        if (index >= CONFIG.MAX_NODES) break;
+        const node = nodePool[index++];
+        node.active = true;
+        node.type = entry.spec.type;
+        node.maxYield = entry.spec.yield;
+        node.units = entry.spec.yield;
+        node.regrowTime = entry.spec.regrow;
+        node.regrowTimer = 0;
+        node.radius = entry.spec.radius || 16;
+        node.phase = rng() * Math.PI * 2;
+
+        let nx = 0, ny = 0, valid = false;
+        let attempts = 0;
+        while (!valid && attempts < 200) {
+          attempts++;
+          nx = 40 + rng() * (CONFIG.CANVAS_WIDTH - 80);
+          ny = 40 + rng() * (CONFIG.CANVAS_HEIGHT - 80);
+
+          const distPond = Math.hypot(nx - pond.x, ny - pond.y);
+          if (distPond < pond.radius + 50) continue;
+
+          const distStart = Math.hypot(nx - CONFIG.MARA_START_X, ny - CONFIG.MARA_START_Y);
+          if (distStart < 120) continue;
+
+          valid = true;
+        }
+
+        node.x = nx;
+        node.y = ny;
+      }
+    }
   }
 
   function reset() {
-    player.x = 300;
-    player.y = 380;
-    player.facing = 0;
-    player.health = PLAYER.maxHealth;
-    player.maxHealth = PLAYER.maxHealth;
-    player.hunger = PLAYER.maxHunger;
-    player.invulnerable = 0;
-    player.swingTimer = 0;
-    player.swingAnim = 0;
-    player.hasTorch = false;
-    player.cloak = false;
-    inv.wood = 0;
-    inv.stone = 0;
-    inv.berries = 0;
-    inv.fiber = 0;
-    inv.pelts = 0;
-    scatterNodes();
-    for (const wolf of wolves) wolf.active = false;
-    for (const b of buildings) b.active = false;
-    for (let i = 0; i < notes.length; i += 1) notes[i] = '';
-    state.noteCount = 0;
-    state.day = 1;
-    state.time = 10;
-    state.elapsed = 0;
-    state.gathered = 0;
-    state.wolvesKilled = 0;
-    state.built = 0;
-    state.over = null;
-    state.overReason = '';
-    state.toast = '';
-    state.toastTimer = 0;
-    state.gatherTarget = null;
-    state.gatherProgress = 0;
-    state.nightSpawned = false;
-    state.duskWarned = false;
-    state.won = false;
+    state.mara.x = CONFIG.MARA_START_X;
+    state.mara.y = CONFIG.MARA_START_Y;
+    state.mara.facingX = 1;
+    state.mara.facingY = 0;
+    state.mara.health = CONFIG.MARA_MAX_HEALTH;
+    state.mara.maxHealth = CONFIG.MARA_MAX_HEALTH;
+    state.mara.hunger = CONFIG.MARA_MAX_HUNGER;
+    state.mara.maxHunger = CONFIG.MARA_MAX_HUNGER;
+    state.mara.hasTorch = false;
+    state.mara.hasCloak = false;
+    state.mara.invulnerableTimer = 0;
+    state.mara.swingCooldown = 0;
+    state.mara.isSwinging = false;
+    state.mara.swingTimer = 0;
+    state.mara.gatheringNode = null;
+    state.mara.gatherProgress = 0;
+    state.mara.inventory.wood = 0;
+    state.mara.inventory.stone = 0;
+    state.mara.inventory.berries = 0;
+    state.mara.inventory.fiber = 0;
+    state.mara.inventory.pelts = 0;
+
+    state.clockTime = 0;
+    state.dayNumber = 1;
+    state.isNight = false;
+    state.daysSurvived = 0;
+    state.unitsGathered = 0;
+    state.wolvesDrivenOff = 0;
+    state.thingsBuilt = 0;
+    state.journal = [];
+    state.toast.message = '';
+    state.toast.timer = 0;
+    state.isGameOver = false;
+    state.isWin = false;
+    state.lossReason = '';
+
+    for (const b of buildingPool) b.active = false;
+    for (const w of wolfPool) w.active = false;
+
+    populateNodes();
   }
 
-  function isNight() {
-    return state.time >= DAY_LENGTH;
+  // Initial setup
+  reset();
+
+  function angleDiff(a, b) {
+    let diff = a - b;
+    while (diff < -Math.PI) diff += Math.PI * 2;
+    while (diff > Math.PI) diff -= Math.PI * 2;
+    return Math.abs(diff);
   }
 
-  // The pond blocks movement: slide along its edge instead of stopping dead against it,
-  // so Mara (and the wolves) can walk around the water instead of getting pinned on it.
-  function slidePond(x, y, nx, ny, radius) {
-    const d = dist(nx, ny, POND.x, POND.y);
-    if (d >= POND.r + radius) return { x: nx, y: ny };
-    const mx = nx - x;
-    const my = ny - y;
-    const nrmX = (nx - POND.x) / (d || 1);
-    const nrmY = (ny - POND.y) / (d || 1);
-    const inward = mx * nrmX + my * nrmY;
-    if (inward <= 0) return { x: nx, y: ny };
-    const tx = mx - nrmX * inward;
-    const ty = my - nrmY * inward;
-    let rx = x + tx;
-    let ry = y + ty;
-    const rd = dist(rx, ry, POND.x, POND.y);
-    if (rd < POND.r + radius) {
-      const push = Math.atan2(ry - POND.y, rx - POND.x);
-      rx = POND.x + Math.cos(push) * (POND.r + radius + 1);
-      ry = POND.y + Math.sin(push) * (POND.r + radius + 1);
-    }
-    return { x: rx, y: ry };
+  function checkShelterStanding() {
+    return buildingPool.some(b => b.active && b.type === 'shelter');
   }
 
-  function nearestFire(x, y) {
-    let best = Infinity;
-    for (const b of buildings) {
-      if (!b.active || b.kind !== 'campfire') continue;
-      best = Math.min(best, dist(x, y, b.x, b.y));
-    }
-    return best;
-  }
-
-  function nearestFireBuilding(x, y) {
-    let best = null;
-    let bestD = Infinity;
-    for (const b of buildings) {
-      if (!b.active || b.kind !== 'campfire') continue;
-      const d = dist(x, y, b.x, b.y);
-      if (d < bestD) {
-        bestD = d;
-        best = b;
-      }
-    }
-    return best;
-  }
-
-  function hasShelter() {
-    for (const b of buildings) if (b.active && b.kind === 'shelter') return true;
-    return false;
-  }
-
-  function freeWolf() {
-    for (const w of wolves) if (!w.active) return w;
-    return null;
-  }
-
-  function spawnWolves() {
-    const count = Math.min(1 + state.day, POOL_WOLVES);
-    for (let i = 0; i < count; i += 1) {
-      const w = freeWolf();
-      if (w === null) return;
-      w.active = true;
-      // From night 2, the first wolf is the alpha: it ignores firelight and charges Mara.
-      w.alpha = state.day >= 2 && i === 0;
-      w.hp = w.alpha ? WOLF.hp + 1 : WOLF.hp;
-      w.flee = 0;
-      w.biteTimer = 0;
-      w.delay = 2.5;
-      w.phase = random() * Math.PI * 2;
-      const side = i % 4;
-      if (side === 0) { w.x = -WOLF.spawnMargin; w.y = 100 + random() * (FIELD.height - 200); }
-      else if (side === 1) { w.x = FIELD.width + WOLF.spawnMargin; w.y = 100 + random() * (FIELD.height - 200); }
-      else if (side === 2) { w.x = 100 + random() * (FIELD.width - 200); w.y = -WOLF.spawnMargin; }
-      else { w.x = 100 + random() * (FIELD.width - 200); w.y = FIELD.height + WOLF.spawnMargin; }
-    }
-  }
-
-  function freeBuilding() {
-    for (const b of buildings) if (!b.active) return b;
-    return null;
-  }
-
-  function tryBuild(kind, events) {
-    const cost = BUILD[kind];
-    if (inv.wood < cost.wood || inv.stone < cost.stone || inv.fiber < cost.fiber) {
-      state.toast = `Need ${cost.wood} wood, ${cost.stone} stone, ${cost.fiber} fiber for ${cost.label}.`;
-      state.toastTimer = 2.5;
-      return events;
-    }
-    if (kind === 'torch') {
-      if (player.hasTorch) {
-        state.toast = 'You already carry a torch.';
-        state.toastTimer = 2;
-        return events;
-      }
-      inv.wood -= cost.wood;
-      inv.fiber -= cost.fiber;
-      player.hasTorch = true;
-      state.built += 1;
-      state.toast = 'Torch lit — Space swings it at wolves. 3 pelts make a warm cloak.';
-      state.toastTimer = 3;
-      return events | EVENT_BUILD;
-    }
-    const b = freeBuilding();
-    if (b === null) return events;
-    inv.wood -= cost.wood;
-    inv.stone -= cost.stone;
-    inv.fiber -= cost.fiber;
-    b.active = true;
-    b.kind = kind;
-    b.lit = kind === 'campfire';
-    const bx = player.x + Math.cos(player.facing) * 44;
-    const by = player.y + Math.sin(player.facing) * 44;
-    b.x = Math.min(FIELD.width - 40, Math.max(40, bx));
-    b.y = Math.min(FIELD.height - 40, Math.max(40, by));
-    state.built += 1;
-    state.toast = kind === 'campfire'
-      ? 'Campfire built — its light keeps the wolves out.'
-      : 'Shelter built — survive the nights, and the dawn of Day 4 is yours.';
-    state.toastTimer = 3;
-    return events | EVENT_BUILD;
-  }
-
-  function nearestNode() {
-    let best = null;
-    let bestD = Infinity;
-    for (const node of nodes) {
-      if (!node.active || node.amount <= 0) continue;
-      const d = dist(player.x, player.y, node.x, node.y);
-      if (d < bestD) {
-        bestD = d;
-        best = node;
-      }
-    }
-    return bestD <= PLAYER.gatherRange ? best : null;
-  }
-
-  /**
-   * One fixed step. `input` is { dir: {x, y}, gatherHeld: bool, actions: bit flags }.
-   * With `harmless` set (the title screen's backdrop) time drifts but nothing can hurt Mara
-   * and nothing is gathered or spent.
-   */
-  function step(dt, input, harmless) {
+  function step(dt = CONFIG.DT, input = {}, isHarmless = false) {
     let events = 0;
-    state.elapsed += dt;
-    if (state.toastTimer > 0) state.toastTimer = Math.max(0, state.toastTimer - dt);
-    if (player.invulnerable > 0) player.invulnerable = Math.max(0, player.invulnerable - dt);
-    if (player.swingTimer > 0) player.swingTimer = Math.max(0, player.swingTimer - dt);
-    if (player.swingAnim > 0) player.swingAnim = Math.max(0, player.swingAnim - dt);
+    if (state.isGameOver) return events;
 
-    // --- clock: day, then night, then dawn ---
-    const wasNight = isNight();
-    state.time += dt;
-    if (state.time >= CYCLE) {
-      state.time -= CYCLE;
-      state.day += 1;
-      state.nightSpawned = false;
-      state.duskWarned = false;
-      player.health = Math.min(player.maxHealth, player.health + 10);
-      if (state.noteCount < DAWN_NOTES.length) {
-        notes[state.noteCount] = DAWN_NOTES[state.noteCount];
-        state.noteCount += 1;
-      }
-      events |= EVENT_DAWN;
-      if (state.day >= WIN_DAY && hasShelter()) {
-        state.won = true;
-        state.over = 'won';
-        state.overReason = 'Dawn of Day 4 — Mara survived, shelter standing, journal full.';
-        return events | EVENT_WIN;
-      }
-      state.toast = state.day >= WIN_DAY
-        ? 'Dawn of Day 4 — but no shelter yet. Build one, then survive one more night.'
-        : `Dawn of Day ${state.day} — the wolves are gone. Gather, build, eat.`;
-      state.toastTimer = 4;
-    }
-    const night = isNight();
-    if (!night && !state.duskWarned && state.time >= DAY_LENGTH - 12 && !harmless) {
-      state.duskWarned = true;
-      state.toast = 'Dusk — get back to the campfire before dark!';
-      state.toastTimer = 3.5;
-    }
-    if (night && !wasNight && !state.nightSpawned && !harmless) {
-      state.nightSpawned = true;
-      spawnWolves();
-      state.toast = `Night ${state.day} falls — the wolves are coming. Stay in the firelight.`;
-      state.toastTimer = 4;
-      events |= EVENT_HOWL;
+    // Toast decay
+    if (state.toast.timer > 0) {
+      state.toast.timer = Math.max(0, state.toast.timer - dt);
+      if (state.toast.timer === 0) state.toast.message = '';
     }
 
-    // --- movement ---
-    const dir = input.dir;
-    if (dir.x !== 0 || dir.y !== 0) {
-      player.facing = Math.atan2(dir.y, dir.x);
-      let nextX = player.x + dir.x * PLAYER.speed * dt;
-      let nextY = player.y + dir.y * PLAYER.speed * dt;
-      const slid = slidePond(player.x, player.y, nextX, nextY, PLAYER.radius);
-      nextX = slid.x;
-      nextY = slid.y;
-      player.x = Math.min(FIELD.width - MARGIN, Math.max(MARGIN, nextX));
-      player.y = Math.min(FIELD.height - MARGIN, Math.max(MARGIN, nextY));
-    }
-
-    if (harmless) return events;
-
-    // --- hunger & warmth ---
-    player.hunger = Math.max(0, player.hunger - PLAYER.hungerDrain * dt);
-    if (player.hunger <= 0) {
-      player.health -= PLAYER.starveDrain * dt;
-    } else if (night && nearestFire(player.x, player.y) < BUILD.campfire.light) {
-      player.health = Math.min(player.maxHealth, player.health + PLAYER.fireWarmth * dt);
-    }
-    if (player.health <= 0) {
-      player.health = 0;
-      state.over = 'lost';
-      state.overReason = player.hunger <= 0
-        ? 'Mara starved on Ember Isle. The berries were right there — gather with E, eat with Q.'
-        : 'The Night Wolves got Mara. Firelight is the only safe place after dark.';
-      return events | EVENT_OVER;
-    }
-
-    // --- gathering ---
-    const target = input.gatherHeld ? nearestNode() : null;
-    if (target !== null && state.gatherTarget === target) {
-      state.gatherProgress += dt;
-      if (state.gatherProgress >= PLAYER.gatherTime) {
-        state.gatherProgress = 0;
-        state.gatherTarget = null;
-        target.amount -= 1;
-        inv[NODE_DEFS[target.kind].resource] += 1;
-        state.gathered += 1;
-        events |= EVENT_GATHER;
-        if (target.amount <= 0) {
-          target.active = false;
-          target.regrow = NODE_DEFS[target.kind].regrow;
-        }
-      }
-    } else {
-      state.gatherTarget = target;
-      state.gatherProgress = 0;
-    }
-
-    // --- node regrowth ---
-    for (const node of nodes) {
-      if (!node.active && node.regrow > 0) {
-        node.regrow -= dt;
-        if (node.regrow <= 0) {
-          node.active = true;
-          node.amount = NODE_DEFS[node.kind].yield;
+    // Node sway phase update & regrowth
+    for (const n of nodePool) {
+      if (!n.active) continue;
+      n.phase += dt;
+      if (n.units <= 0) {
+        n.regrowTimer -= dt;
+        if (n.regrowTimer <= 0) {
+          n.units = n.maxYield;
         }
       }
     }
 
-    // --- one-shot actions ---
-    const actions = input.actions;
-    if (actions & 8) { // swing
-      if (player.swingTimer <= 0) {
-        player.swingTimer = PLAYER.swingCooldown;
-        player.swingAnim = 0.25;
-        for (const w of wolves) {
-          if (!w.active) continue;
-          const d = dist(player.x, player.y, w.x, w.y);
-          if (d > PLAYER.swingRange + WOLF.radius) continue;
-          const ang = Math.atan2(w.y - player.y, w.x - player.x);
-          let diff = Math.abs(ang - player.facing);
-          if (diff > Math.PI) diff = Math.PI * 2 - diff;
-          if (diff > PLAYER.swingArc / 2) continue;
-          if (player.hasTorch) {
-            w.hp -= 1;
-            if (w.hp <= 0) {
-              w.active = false;
-              inv.pelts += 1;
-              state.wolvesKilled += 1;
-              events |= EVENT_WOLF_KILL;
-              if (inv.pelts >= CLOAK_PELTS && !player.cloak) {
-                player.cloak = true;
-                player.maxHealth += CLOAK_BONUS;
-                player.health = Math.min(player.maxHealth, player.health + CLOAK_BONUS);
-                state.toast = 'Warm cloak crafted from 3 pelts — max health +25.';
-                state.toastTimer = 3;
-              } else {
-                state.toast = `Wolf down — pelt ${inv.pelts}/${CLOAK_PELTS} for a warm cloak.`;
-                state.toastTimer = 2;
-              }
-            } else {
-              w.flee = 2;
-            }
-          } else {
-            w.flee = 1.2;
+    // 1. Clock Advancement
+    const prevClock = state.clockTime;
+    state.clockTime += dt;
+
+    // Dusk warning (12 seconds before dusk, t=63s)
+    if (prevClock < 63 && state.clockTime >= 63) {
+      setToast("Dusk approaches — get back to the campfire before dark!", CONFIG.DUSK_WARNING_DURATION);
+    }
+
+    const wasNight = state.isNight;
+    state.isNight = state.clockTime >= CONFIG.DAY_DURATION;
+
+    // Nightfall transition
+    if (!wasNight && state.isNight) {
+      events |= EVENTS.NIGHT_FALLING;
+      setToast("The wolves are coming — stay in the firelight!", CONFIG.NIGHT_MSG_DURATION);
+      if (!isHarmless) {
+        spawnWolves(state.dayNumber);
+      }
+    }
+
+    // Day transition (Dawn at t >= 120s)
+    if (state.clockTime >= CONFIG.CYCLE_DURATION) {
+      state.clockTime -= CONFIG.CYCLE_DURATION;
+      state.isNight = false;
+      events |= EVENTS.DAWN;
+
+      if (!isHarmless) {
+        state.daysSurvived++;
+        state.mara.health = Math.min(state.mara.maxHealth, state.mara.health + CONFIG.DAWN_HEAL);
+
+        // Journal recording
+        const journalIdx = state.dayNumber - 1;
+        if (journalIdx >= 0 && journalIdx < CONFIG.JOURNAL.length) {
+          if (!state.journal.includes(CONFIG.JOURNAL[journalIdx])) {
+            state.journal.push(CONFIG.JOURNAL[journalIdx]);
           }
         }
-      }
-    }
-    if (actions & 16) { // eat
-      if (inv.berries > 0 && player.hunger < PLAYER.maxHunger) {
-        inv.berries -= 1;
-        player.hunger = Math.min(PLAYER.maxHunger, player.hunger + BERRY_FOOD);
-        events |= EVENT_EAT;
-      }
-    }
-    if (actions & 32) events = tryBuild('campfire', events);
-    if (actions & 64) events = tryBuild('shelter', events);
-    if (actions & 128) events = tryBuild('torch', events);
 
-    // --- wolves ---
-    const baseSpeed = Math.min(WOLF.maxSpeed, WOLF.speed + WOLF.speedPerNight * (state.day - 1));
-    for (const w of wolves) {
-      if (!w.active) continue;
-      const ox = w.x;
-      const oy = w.y;
-      const speed = w.alpha ? baseSpeed + 14 : baseSpeed;
-      if (w.delay > 0) {
-        // Fresh from the treeline: the pack sniffs the air before it charges.
-        w.delay -= dt;
-      } else if (w.flee > 0) {
-        w.flee -= dt;
-        const away = Math.atan2(w.y - player.y, w.x - player.x);
-        w.x += Math.cos(away) * speed * 1.25 * dt;
-        w.y += Math.sin(away) * speed * 1.25 * dt;
-      } else if (!night) {
-        // Dawn: flee off the field and despawn.
-        const away = Math.atan2(w.y - FIELD.height / 2, w.x - FIELD.width / 2);
-        w.x += Math.cos(away) * speed * 1.4 * dt;
-        w.y += Math.sin(away) * speed * 1.4 * dt;
-        if (w.x < -60 || w.x > FIELD.width + 60 || w.y < -60 || w.y > FIELD.height + 60) w.active = false;
-        continue;
-      } else {
-        // Night: ordinary wolves circle the campfire light; the alpha charges straight in.
-        const fire = nearestFireBuilding(w.x, w.y);
-        const fireD = fire === null ? Infinity : dist(w.x, w.y, fire.x, fire.y);
-        const toPlayer = Math.atan2(player.y - w.y, player.x - w.x);
-        if (!w.alpha && fire !== null && fireD < WOLF.fireKeepOut) {
-          // Circle the fire itself, keeping its distance.
-          const toFire = Math.atan2(w.y - fire.y, w.x - fire.x);
-          const tangent = toFire + Math.PI / 2;
-          w.x += Math.cos(tangent) * speed * 0.7 * dt;
-          w.y += Math.sin(tangent) * speed * 0.7 * dt;
-          // Drift back out if the circle tightens onto the fire.
-          if (fireD < WOLF.fireKeepOut - 24) {
-            w.x += Math.cos(toFire) * speed * 0.5 * dt;
-            w.y += Math.sin(toFire) * speed * 0.5 * dt;
+        // Win check on Day 4 dawn (after surviving 3 nights)
+        if (state.dayNumber >= CONFIG.TOTAL_DAYS_TO_WIN) {
+          if (checkShelterStanding()) {
+            state.isWin = true;
+            state.isGameOver = true;
+            events |= EVENTS.GAME_WON;
+          } else {
+            setToast("No shelter yet! Build one and survive one more night.", CONFIG.DAWN_MSG_DURATION);
           }
         } else {
-          w.x += Math.cos(toPlayer) * speed * dt;
-          w.y += Math.sin(toPlayer) * speed * dt;
+          setToast("The wolves are gone. Gather, build, and eat!", CONFIG.DAWN_MSG_DURATION);
         }
-      }
-      w.x = Math.min(FIELD.width + 70, Math.max(-70, w.x));
-      w.y = Math.min(FIELD.height + 70, Math.max(-70, w.y));
-      // Wolves walk around the pond too, like Mara.
-      const wSlid = slidePond(ox, oy, w.x, w.y, WOLF.radius);
-      w.x = wSlid.x;
-      w.y = wSlid.y;
-      // Separation so wolves do not stack.
-      for (const other of wolves) {
-        if (other === w || !other.active) continue;
-        const d = dist(w.x, w.y, other.x, other.y);
-        if (d > 0 && d < WOLF.radius * 2) {
-          const push = (WOLF.radius * 2 - d) / 2;
-          const nx = (w.x - other.x) / d;
-          const ny = (w.y - other.y) / d;
-          w.x += nx * push;
-          w.y += ny * push;
-        }
-      }
-      // Bite.
-      if (night && w.flee <= 0 && player.invulnerable <= 0) {
-        if (dist(player.x, player.y, w.x, w.y) < PLAYER.radius + WOLF.radius + 2) {
-          player.health -= WOLF.bite;
-          player.invulnerable = PLAYER.invulnerable;
-          const away = Math.atan2(player.y - w.y, player.x - w.x);
-          player.x = Math.min(FIELD.width - MARGIN, Math.max(MARGIN, player.x + Math.cos(away) * 26));
-          player.y = Math.min(FIELD.height - MARGIN, Math.max(MARGIN, player.y + Math.sin(away) * 26));
-          events |= EVENT_HIT;
-          if (player.health <= 0) {
-            player.health = 0;
-            state.over = 'lost';
-            state.overReason = 'The Night Wolves got Mara. Firelight is the only safe place after dark.';
-            return events | EVENT_OVER;
+
+        state.dayNumber++;
+
+        // Wolves flee off field at dawn
+        for (const wolf of wolfPool) {
+          if (wolf.active) {
+            wolf.state = 'flee_dawn';
           }
         }
       }
-      if (w.biteTimer > 0) w.biteTimer -= dt;
+    }
+
+    // 2. Mara Timers & Regeneration
+    state.mara.invulnerableTimer = Math.max(0, state.mara.invulnerableTimer - dt);
+    state.mara.swingCooldown = Math.max(0, state.mara.swingCooldown - dt);
+    if (state.mara.isSwinging) {
+      state.mara.swingTimer -= dt;
+      if (state.mara.swingTimer <= 0) {
+        state.mara.isSwinging = false;
+      }
+    }
+
+    // Hunger & Starvation
+    if (!isHarmless) {
+      state.mara.hunger = Math.max(0, state.mara.hunger - (100 / CONFIG.HUNGER_DRAIN_TIME) * dt);
+      if (state.mara.hunger === 0) {
+        state.mara.health -= CONFIG.STARVATION_DAMAGE * dt;
+        if (state.mara.health <= 0) {
+          state.mara.health = 0;
+          state.isGameOver = true;
+          state.isWin = false;
+          state.lossReason = 'hunger';
+          events |= EVENTS.GAME_LOST;
+        }
+      }
+
+      // Campfire warming at night
+      if (state.isNight) {
+        let inCampfireLight = false;
+        for (const b of buildingPool) {
+          if (b.active && b.type === 'campfire') {
+            const dist = Math.hypot(state.mara.x - b.x, state.mara.y - b.y);
+            if (dist <= b.lightRadius) {
+              inCampfireLight = true;
+              break;
+            }
+          }
+        }
+        if (inCampfireLight) {
+          state.mara.health = Math.min(state.mara.maxHealth, state.mara.health + CONFIG.CAMPFIRE_HEAL_RATE * dt);
+        }
+      }
+    }
+
+    // 3. Movement
+    const dirX = input.dx || 0;
+    const dirY = input.dy || 0;
+    if (dirX !== 0 || dirY !== 0) {
+      const len = Math.hypot(dirX, dirY);
+      const normX = dirX / len;
+      const normY = dirY / len;
+      state.mara.facingX = normX;
+      state.mara.facingY = normY;
+
+      state.mara.x += normX * CONFIG.MARA_SPEED * dt;
+      state.mara.y += normY * CONFIG.MARA_SPEED * dt;
+
+      clampToBounds(state.mara, state.mara.radius);
+      resolvePondCollision(state.mara, state.mara.radius);
+    }
+
+    // 4. Action handling
+    const actions = input.actions || 0;
+
+    // Eat Berry
+    if ((actions & CONFIG.ACTIONS.EAT) && !isHarmless) {
+      if (state.mara.inventory.berries > 0 && state.mara.hunger < state.mara.maxHunger) {
+        state.mara.inventory.berries--;
+        state.mara.hunger = Math.min(state.mara.maxHunger, state.mara.hunger + CONFIG.BERRY_HUNGER_RESTORE);
+        events |= EVENTS.EATEN;
+      }
+    }
+
+    // Building
+    if (!isHarmless) {
+      if (actions & CONFIG.ACTIONS.BUILD_TORCH) {
+        if (state.mara.hasTorch) {
+          setToast("Already carrying a torch.", 2.5);
+        } else {
+          const woodNeed = Math.max(0, CONFIG.BUILDINGS.TORCH.cost.wood - state.mara.inventory.wood);
+          const fiberNeed = Math.max(0, CONFIG.BUILDINGS.TORCH.cost.fiber - state.mara.inventory.fiber);
+          if (woodNeed === 0 && fiberNeed === 0) {
+            state.mara.inventory.wood -= CONFIG.BUILDINGS.TORCH.cost.wood;
+            state.mara.inventory.fiber -= CONFIG.BUILDINGS.TORCH.cost.fiber;
+            state.mara.hasTorch = true;
+            state.thingsBuilt++;
+            events |= EVENTS.BUILT;
+            setToast("Crafted a torch!", 2.5);
+          } else {
+            const reqs = [];
+            if (woodNeed > 0) reqs.push(`${woodNeed} wood`);
+            if (fiberNeed > 0) reqs.push(`${fiberNeed} fiber`);
+            setToast(`Need ${reqs.join(', ')}`, 2.5);
+          }
+        }
+      } else if (actions & CONFIG.ACTIONS.BUILD_CAMPFIRE) {
+        const woodNeed = Math.max(0, CONFIG.BUILDINGS.CAMPFIRE.cost.wood - state.mara.inventory.wood);
+        const stoneNeed = Math.max(0, CONFIG.BUILDINGS.CAMPFIRE.cost.stone - state.mara.inventory.stone);
+        if (woodNeed === 0 && stoneNeed === 0) {
+          let bx = state.mara.x + state.mara.facingX * CONFIG.BUILD_DISTANCE;
+          let by = state.mara.y + state.mara.facingY * CONFIG.BUILD_DISTANCE;
+          bx = Math.max(40, Math.min(CONFIG.CANVAS_WIDTH - 40, bx));
+          by = Math.max(40, Math.min(CONFIG.CANVAS_HEIGHT - 40, by));
+
+          const freeSlot = buildingPool.find(b => !b.active);
+          if (freeSlot) {
+            freeSlot.active = true;
+            freeSlot.type = 'campfire';
+            freeSlot.x = bx;
+            freeSlot.y = by;
+            freeSlot.lightRadius = CONFIG.BUILDINGS.CAMPFIRE.lightRadius;
+            state.mara.inventory.wood -= CONFIG.BUILDINGS.CAMPFIRE.cost.wood;
+            state.mara.inventory.stone -= CONFIG.BUILDINGS.CAMPFIRE.cost.stone;
+            state.thingsBuilt++;
+            events |= EVENTS.BUILT;
+            setToast("Built a campfire!", 2.5);
+          }
+        } else {
+          const reqs = [];
+          if (woodNeed > 0) reqs.push(`${woodNeed} wood`);
+          if (stoneNeed > 0) reqs.push(`${stoneNeed} stone`);
+          setToast(`Need ${reqs.join(', ')}`, 2.5);
+        }
+      } else if (actions & CONFIG.ACTIONS.BUILD_SHELTER) {
+        const woodNeed = Math.max(0, CONFIG.BUILDINGS.SHELTER.cost.wood - state.mara.inventory.wood);
+        const stoneNeed = Math.max(0, CONFIG.BUILDINGS.SHELTER.cost.stone - state.mara.inventory.stone);
+        const fiberNeed = Math.max(0, CONFIG.BUILDINGS.SHELTER.cost.fiber - state.mara.inventory.fiber);
+        if (woodNeed === 0 && stoneNeed === 0 && fiberNeed === 0) {
+          let bx = state.mara.x + state.mara.facingX * CONFIG.BUILD_DISTANCE;
+          let by = state.mara.y + state.mara.facingY * CONFIG.BUILD_DISTANCE;
+          bx = Math.max(40, Math.min(CONFIG.CANVAS_WIDTH - 40, bx));
+          by = Math.max(40, Math.min(CONFIG.CANVAS_HEIGHT - 40, by));
+
+          const freeSlot = buildingPool.find(b => !b.active);
+          if (freeSlot) {
+            freeSlot.active = true;
+            freeSlot.type = 'shelter';
+            freeSlot.x = bx;
+            freeSlot.y = by;
+            freeSlot.lightRadius = 0;
+            state.mara.inventory.wood -= CONFIG.BUILDINGS.SHELTER.cost.wood;
+            state.mara.inventory.stone -= CONFIG.BUILDINGS.SHELTER.cost.stone;
+            state.mara.inventory.fiber -= CONFIG.BUILDINGS.SHELTER.cost.fiber;
+            state.thingsBuilt++;
+            events |= EVENTS.BUILT;
+            setToast("Built a shelter!", 2.5);
+          }
+        } else {
+          const reqs = [];
+          if (woodNeed > 0) reqs.push(`${woodNeed} wood`);
+          if (stoneNeed > 0) reqs.push(`${stoneNeed} stone`);
+          if (fiberNeed > 0) reqs.push(`${fiberNeed} fiber`);
+          setToast(`Need ${reqs.join(', ')}`, 2.5);
+        }
+      }
+    }
+
+    // Torch / Weapon Swing
+    if ((actions & CONFIG.ACTIONS.SWING) && state.mara.swingCooldown <= 0) {
+      state.mara.swingCooldown = CONFIG.TORCH_SWING_COOLDOWN;
+      state.mara.isSwinging = true;
+      state.mara.swingTimer = 0.15;
+
+      const swingReach = CONFIG.TORCH_SWING_RADIUS + CONFIG.WOLF_RADIUS;
+      const facingAngle = Math.atan2(state.mara.facingY, state.mara.facingX);
+
+      for (const wolf of wolfPool) {
+        if (!wolf.active || wolf.hp <= 0) continue;
+        const dist = Math.hypot(wolf.x - state.mara.x, wolf.y - state.mara.y);
+        if (dist <= swingReach) {
+          const wolfAngle = Math.atan2(wolf.y - state.mara.y, wolf.x - state.mara.x);
+          const diff = angleDiff(wolfAngle, facingAngle);
+          if (diff <= CONFIG.TORCH_SWING_ARC * 0.5 || dist < 25) {
+            if (state.mara.hasTorch) {
+              wolf.hp -= 1;
+              wolf.fleeTimer = CONFIG.WOLF_FLEE_TORCH_TIME;
+              wolf.state = 'flee';
+              events |= EVENTS.WOLF_DRIVEN_OFF;
+
+              if (wolf.hp <= 0) {
+                wolf.active = false;
+                state.mara.inventory.pelts++;
+                state.wolvesDrivenOff++;
+
+                // Cloak crafting
+                if (state.mara.inventory.pelts >= CONFIG.CLOAK_COST_PELTS && !state.mara.hasCloak) {
+                  state.mara.hasCloak = true;
+                  state.mara.maxHealth += CONFIG.CLOAK_HEALTH_BONUS;
+                  state.mara.health = Math.min(state.mara.maxHealth, state.mara.health + CONFIG.CLOAK_HEALTH_BONUS);
+                  setToast("Crafted a warm cloak from pelts! Max HP +25", 3.5);
+                }
+              }
+            } else {
+              // Shove without torch
+              wolf.fleeTimer = CONFIG.WOLF_FLEE_SHOVE_TIME;
+              wolf.state = 'flee';
+              const pushDx = (wolf.x - state.mara.x) / (dist || 1);
+              const pushDy = (wolf.y - state.mara.y) / (dist || 1);
+              wolf.x += pushDx * 30;
+              wolf.y += pushDy * 30;
+              events |= EVENTS.WOLF_DRIVEN_OFF;
+            }
+          }
+        }
+      }
+    }
+
+    // 5. Gathering
+    if (input.gather) {
+      let closestNode = null;
+      let minDist = Infinity;
+      for (const n of nodePool) {
+        if (n.active && n.units > 0) {
+          const d = Math.hypot(state.mara.x - n.x, state.mara.y - n.y);
+          if (d <= CONFIG.GATHER_RADIUS && d < minDist) {
+            minDist = d;
+            closestNode = n;
+          }
+        }
+      }
+
+      if (closestNode) {
+        if (state.mara.gatheringNode === closestNode) {
+          state.mara.gatherProgress += dt;
+        } else {
+          state.mara.gatheringNode = closestNode;
+          state.mara.gatherProgress = dt;
+        }
+
+        if (state.mara.gatherProgress >= CONFIG.GATHER_TIME) {
+          state.mara.gatherProgress -= CONFIG.GATHER_TIME;
+          closestNode.units--;
+          state.unitsGathered++;
+          events |= EVENTS.GATHERED;
+
+          const resType = closestNode.type;
+          if (resType === 'pine') state.mara.inventory.wood++;
+          else if (resType === 'rock') state.mara.inventory.stone++;
+          else if (resType === 'berry') state.mara.inventory.berries++;
+          else if (resType === 'grass') state.mara.inventory.fiber++;
+
+          if (closestNode.units <= 0) {
+            closestNode.regrowTimer = closestNode.regrowTime;
+            state.mara.gatheringNode = null;
+            state.mara.gatherProgress = 0;
+          }
+        }
+      } else {
+        state.mara.gatheringNode = null;
+        state.mara.gatherProgress = 0;
+      }
+    } else {
+      state.mara.gatheringNode = null;
+      state.mara.gatherProgress = 0;
+    }
+
+    // 6. Wolf AI & Physics
+    if (!isHarmless) {
+      for (const wolf of wolfPool) {
+        if (!wolf.active) continue;
+
+        if (wolf.state === 'flee_dawn') {
+          // Flee off field at dawn
+          const dx = wolf.x - state.mara.x;
+          const dy = wolf.y - state.mara.y;
+          const len = Math.hypot(dx, dy) || 1;
+          const fleeSpeed = wolf.speed * CONFIG.WOLF_FLEE_SPEED_MULT;
+          wolf.x += (dx / len) * fleeSpeed * dt;
+          wolf.y += (dy / len) * fleeSpeed * dt;
+
+          if (wolf.x < -60 || wolf.x > CONFIG.CANVAS_WIDTH + 60 ||
+              wolf.y < -60 || wolf.y > CONFIG.CANVAS_HEIGHT + 60) {
+            wolf.active = false;
+          }
+          continue;
+        }
+
+        if (state.isNight) {
+          if (wolf.sniffTimer > 0) {
+            wolf.sniffTimer -= dt;
+          } else if (wolf.fleeTimer > 0) {
+            wolf.fleeTimer -= dt;
+            const dx = wolf.x - state.mara.x;
+            const dy = wolf.y - state.mara.y;
+            const len = Math.hypot(dx, dy) || 1;
+            const fleeSpeed = wolf.speed * CONFIG.WOLF_FLEE_SPEED_MULT;
+            wolf.x += (dx / len) * fleeSpeed * dt;
+            wolf.y += (dy / len) * fleeSpeed * dt;
+            resolvePondCollision(wolf, wolf.radius);
+          } else {
+            if (wolf.isAlpha) {
+              // Alpha charges Mara directly, ignoring light
+              const dx = state.mara.x - wolf.x;
+              const dy = state.mara.y - wolf.y;
+              const len = Math.hypot(dx, dy) || 1;
+              wolf.x += (dx / len) * wolf.speed * dt;
+              wolf.y += (dy / len) * wolf.speed * dt;
+              resolvePondCollision(wolf, wolf.radius);
+            } else {
+              // Ordinary wolf: chases Mara, but circles outside lit campfires
+              const dx = state.mara.x - wolf.x;
+              const dy = state.mara.y - wolf.y;
+              const len = Math.hypot(dx, dy) || 1;
+              let nx = wolf.x + (dx / len) * wolf.speed * dt;
+              let ny = wolf.y + (dy / len) * wolf.speed * dt;
+
+              // Prevent stepping inside any lit campfire radius
+              for (const b of buildingPool) {
+                if (b.active && b.type === 'campfire') {
+                  const cdist = Math.hypot(nx - b.x, ny - b.y);
+                  const minLightDist = b.lightRadius + wolf.radius;
+                  if (cdist < minLightDist) {
+                    if (cdist === 0) {
+                      nx = b.x + minLightDist;
+                      ny = b.y;
+                    } else {
+                      nx = b.x + ((nx - b.x) / cdist) * minLightDist;
+                      ny = b.y + ((ny - b.y) / cdist) * minLightDist;
+                    }
+                  }
+                }
+              }
+
+              wolf.x = nx;
+              wolf.y = ny;
+              resolvePondCollision(wolf, wolf.radius);
+            }
+          }
+        }
+      }
+
+      // Wolf overlap resolution
+      for (let i = 0; i < wolfPool.length; i++) {
+        const w1 = wolfPool[i];
+        if (!w1.active) continue;
+        for (let j = i + 1; j < wolfPool.length; j++) {
+          const w2 = wolfPool[j];
+          if (!w2.active) continue;
+          const dx = w2.x - w1.x;
+          const dy = w2.y - w1.y;
+          const dist = Math.hypot(dx, dy);
+          const minDist = w1.radius + w2.radius;
+          if (dist < minDist && dist > 0) {
+            const overlap = (minDist - dist) * 0.5;
+            const nx = dx / dist;
+            const ny = dy / dist;
+            w1.x -= nx * overlap;
+            w1.y -= ny * overlap;
+            w2.x += nx * overlap;
+            w2.y += ny * overlap;
+          }
+        }
+      }
+
+      // Wolf Bites
+      if (state.isNight && !state.isGameOver) {
+        for (const wolf of wolfPool) {
+          if (!wolf.active || wolf.hp <= 0) continue;
+          if (wolf.sniffTimer > 0 || wolf.fleeTimer > 0 || wolf.state === 'flee_dawn') continue;
+
+          const biteRange = state.mara.radius + wolf.radius + CONFIG.WOLF_BITE_RANGE_EXTRA;
+          const dist = Math.hypot(wolf.x - state.mara.x, wolf.y - state.mara.y);
+          if (dist <= biteRange && state.mara.invulnerableTimer <= 0) {
+            state.mara.health -= CONFIG.WOLF_BITE_DAMAGE;
+            state.mara.invulnerableTimer = CONFIG.INVULNERABLE_TIME;
+            events |= EVENTS.BITTEN;
+
+            const kx = (state.mara.x - wolf.x) / (dist || 1);
+            const ky = (state.mara.y - wolf.y) / (dist || 1);
+            state.mara.x += kx * CONFIG.WOLF_KNOCKBACK;
+            state.mara.y += ky * CONFIG.WOLF_KNOCKBACK;
+            clampToBounds(state.mara, state.mara.radius);
+            resolvePondCollision(state.mara, state.mara.radius);
+
+            if (state.mara.health <= 0) {
+              state.mara.health = 0;
+              state.isGameOver = true;
+              state.isWin = false;
+              state.lossReason = 'wolves';
+              events |= EVENTS.GAME_LOST;
+            }
+            break;
+          }
+        }
+      }
     }
 
     return events;
   }
 
-  reset();
-  return { state, reset, step, isNight, pond: POND };
+  return {
+    state,
+    reset,
+    step,
+    isNight: () => state.isNight,
+    pond,
+  };
 }

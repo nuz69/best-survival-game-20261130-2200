@@ -1,260 +1,248 @@
-// The screenshot scenes behind ?shot=start|day|night|win. Each one plays the real rules
-// forward from a fresh world, steered by a scripted autopilot (gather by day, build a
-// campfire before dark, stand in the firelight at night, raise the shelter), so the frame
-// is what a real game looks like and the same seed always gives the same frame.
-import { BUILD, CYCLE, DAY_LENGTH, FIELD, PLAYER, STEP } from './config.js';
-import {
-  EVENT_DAWN, EVENT_OVER, EVENT_WIN,
-} from './world.js';
-import { SCREEN_OVER, SCREEN_PLAY, SCREEN_TITLE } from './render.js';
-
-const START_SECONDS = 5;
-const DAY_SECONDS = 45;
-const NIGHT_EXTRA_SECONDS = 14;
-const WIN_LIMIT_SECONDS = 620;
-
-function dist(ax, ay, bx, by) {
-  return Math.hypot(ax - bx, ay - by);
-}
-
-/** Nearest active node of the given kind, or null. */
-function nearestNodeOf(state, kind) {
-  let best = null;
-  let bestD = Infinity;
-  for (const node of state.nodes) {
-    if (!node.active || node.kind !== kind || node.amount <= 0) continue;
-    const d = dist(state.player.x, state.player.y, node.x, node.y);
-    if (d < bestD) {
-      bestD = d;
-      best = node;
-    }
-  }
-  return best;
-}
-
-/** Nearest active node of any kind. */
-function nearestNode(state) {
-  let best = null;
-  let bestD = Infinity;
-  for (const node of state.nodes) {
-    if (!node.active || node.amount <= 0) continue;
-    const d = dist(state.player.x, state.player.y, node.x, node.y);
-    if (d < bestD) {
-      bestD = d;
-      best = node;
-    }
-  }
-  return best;
-}
-
-function nearestFire(state) {
-  let best = null;
-  let bestD = Infinity;
-  for (const b of state.buildings) {
-    if (!b.active || b.kind !== 'campfire') continue;
-    const d = dist(state.player.x, state.player.y, b.x, b.y);
-    if (d < bestD) {
-      bestD = d;
-      best = b;
-    }
-  }
-  return best;
-}
-
-function hasShelter(state) {
-  return state.buildings.some((b) => b.active && b.kind === 'shelter');
-}
-
-function hasFire(state) {
-  return state.buildings.some((b) => b.active && b.kind === 'campfire');
-}
-
-function canAfford(inv, cost) {
-  return inv.wood >= cost.wood && inv.stone >= cost.stone && inv.fiber >= cost.fiber;
-}
+// Autopilot and Screenshot Staging for MARA — Last Light on Ember Isle
+import { CONFIG } from './config.js';
+import { SCREENS } from './render.js';
 
 /**
- * Steer toward (tx, ty). If the straight line would cross the pond, aim at the tangent
- * point on the pond's far side instead — the one closer to the target — so the walk around
- * the water is one smooth arc instead of an oscillation against the bank.
+ * Autopilot: Plays the game rules forward with a script.
+ * @param {object} state - The current game state.
+ * @returns {object} - An input snapshot { dx, dy, gather, actions }.
  */
-function steer(state, tx, ty) {
-  const p = state.player;
-  let dx = tx - p.x;
-  let dy = ty - p.y;
-  const len = Math.hypot(dx, dy);
-  if (len < 6) return { x: 0, y: 0 };
-  dx /= len;
-  dy /= len;
-  const pond = { x: 980, y: 170, r: 92 };
-  const R = pond.r + PLAYER.radius + 10;
-  // Distance from the pond centre to the straight line player -> target.
-  const toC = { x: pond.x - p.x, y: pond.y - p.y };
-  const along = toC.x * dx + toC.y * dy;
-  const closest = along < 0 ? { x: p.x, y: p.y }
-    : along > len ? { x: tx, y: ty }
-    : { x: p.x + dx * along, y: p.y + dy * along };
-  if (dist(closest.x, closest.y, pond.x, pond.y) >= R) return { x: dx, y: dy };
-  // The line is blocked: the two tangent points from Mara to the pond circle.
-  const d = dist(p.x, p.y, pond.x, pond.y);
-  if (d <= R) {
-    // Pressed against the bank: walk away from the water, on the target's side.
-    const away = Math.atan2(p.y - pond.y, p.x - pond.x);
-    const side = Math.cos(away) * dy - Math.sin(away) * dx > 0 ? 1 : -1;
-    return { x: Math.cos(away + side * Math.PI / 2), y: Math.sin(away + side * Math.PI / 2) };
-  }
-  const thetaC = Math.atan2(p.y - pond.y, p.x - pond.x);
-  const beta = Math.acos(R / d);
-  let bestQ = null;
-  let bestD = Infinity;
-  for (const sign of [1, -1]) {
-    const q = {
-      x: pond.x + R * Math.cos(thetaC + sign * beta),
-      y: pond.y + R * Math.sin(thetaC + sign * beta),
-    };
-    const qd = dist(q.x, q.y, tx, ty);
-    if (qd < bestD) {
-      bestD = qd;
-      bestQ = q;
-    }
-  }
-  const qx = bestQ.x - p.x;
-  const qy = bestQ.y - p.y;
-  const qlen = Math.hypot(qx, qy);
-  if (qlen < 8) return { x: dx, y: dy };
-  return { x: qx / qlen, y: qy / qlen };
-}
+export function autopilot(state) {
+  const { mara, buildings, wolves, clockTime, dayNumber, isNight, pond } = state;
+  const input = { dx: 0, dy: 0, gather: false, actions: 0 };
 
-/**
- * The autopilot's input for one step. Day: gather what the next build needs, then build
- * it. Night: stand inside the campfire light and swing the torch at any wolf in reach.
- */
-function autopilot(state) {
-  const p = state.player;
-  const inv = state.inv;
-  const night = state.time >= DAY_LENGTH;
-  const input = { dir: { x: 0, y: 0 }, gatherHeld: false, actions: 0 };
+  // 1. Basic Needs & Survival
+  if (mara.hunger < 45 && mara.inventory.berries > 0) {
+    input.actions |= CONFIG.ACTIONS.EAT;
+  }
 
-  if (night) {
-    const fire = nearestFire(state);
-    if (fire !== null) {
-      const d = dist(p.x, p.y, fire.x, fire.y);
-      if (d > 60) {
-        input.dir = steer(state, fire.x, fire.y);
-        return input;
-      }
-      // In the light: face the nearest wolf and swing.
-      let wolf = null;
-      let bestD = Infinity;
-      for (const w of state.wolves) {
-        if (!w.active) continue;
-        const wd = dist(p.x, p.y, w.x, w.y);
-        if (wd < bestD) {
-          bestD = wd;
-          wolf = w;
+  // 2. Night Strategy: Stay near campfire and defend
+  if (isNight) {
+    const fire = buildings.find(b => b.active && b.type === 'campfire');
+    if (fire) {
+      const distToFire = Math.hypot(mara.x - fire.x, mara.y - fire.y);
+      if (distToFire > 55) {
+        moveTo(input, mara, fire.x, fire.y, pond);
+      } else {
+        // Find nearest active wolf
+        let nearestWolf = null;
+        let minDist = Infinity;
+        for (const w of wolves) {
+          if (w.active && w.hp > 0) {
+            const d = Math.hypot(mara.x - w.x, mara.y - w.y);
+            if (d < minDist) {
+              minDist = d;
+              nearestWolf = w;
+            }
+          }
+        }
+
+        if (nearestWolf) {
+          const dx = nearestWolf.x - mara.x;
+          const dy = nearestWolf.y - mara.y;
+          const len = Math.hypot(dx, dy) || 1;
+
+          if (minDist < 45) {
+            // Kite / flee away from the wolf while staying near fire
+            input.dx = -dx / len;
+            input.dy = -dy / len;
+          } else {
+            // Face the wolf
+            input.dx = dx / len * 0.001; // Tiny movement to set facing
+            input.dy = dy / len * 0.001;
+          }
+
+          if (minDist < CONFIG.TORCH_SWING_RADIUS + CONFIG.WOLF_RADIUS + 5) {
+            input.actions |= CONFIG.ACTIONS.SWING;
+          }
         }
       }
-      if (wolf !== null && bestD < PLAYER.swingRange + 30) {
-        p.facing = Math.atan2(wolf.y - p.y, wolf.x - p.x);
-        input.actions |= 8; // swing
-      }
-      if (p.hunger < 45 && inv.berries > 0) input.actions |= 16; // eat
-      return input;
+    } else {
+      // No fire? Just flee to center or something, but the script ensures a fire.
+      moveTo(input, mara, CONFIG.CANVAS_WIDTH / 2, CONFIG.CANVAS_HEIGHT / 2, pond);
     }
-    // No fire at night: run for the middle and hope.
-    input.dir = steer(state, FIELD.width / 2, FIELD.height / 2);
     return input;
   }
 
-  // Day: eat when hungry, build what is affordable, gather the rest.
-  if (p.hunger < 45 && inv.berries > 0) input.actions |= 16;
-  // Dusk: stop gathering and get back inside the firelight.
-  if (hasFire(state) && state.time > DAY_LENGTH - 15) {
-    const fire = nearestFire(state);
-    if (fire !== null) {
-      const d = dist(p.x, p.y, fire.x, fire.y);
-      if (d > 55) {
-        input.dir = steer(state, fire.x, fire.y);
-        return input;
-      }
-      return input;
+  // 3. Day Strategy: Gather and Build
+  // Order: Campfire, then Torch, then Shelter. Berries if low.
+  const hasCampfire = buildings.some(b => b.active && b.type === 'campfire');
+  const hasShelter = buildings.some(b => b.active && b.type === 'shelter');
+
+  // Returning to campfire before dusk
+  if (clockTime > CONFIG.DAY_DURATION - 15) {
+    const fire = buildings.find(b => b.active && b.type === 'campfire');
+    if (fire) {
+      moveTo(input, mara, fire.x, fire.y, pond);
+    } else {
+      moveTo(input, mara, CONFIG.MARA_START_X, CONFIG.MARA_START_Y, pond);
     }
-  }
-  if (!hasFire(state) && canAfford(inv, BUILD.campfire)) {
-    input.actions |= 32;
     return input;
   }
-  if (hasFire(state) && !p.hasTorch && canAfford(inv, BUILD.torch)) {
-    input.actions |= 128;
-    return input;
+
+  // Check building requirements
+  if (!hasCampfire) {
+    if (canAfford(mara.inventory, CONFIG.BUILDINGS.CAMPFIRE.cost)) {
+      input.actions |= CONFIG.ACTIONS.BUILD_CAMPFIRE;
+    } else {
+      gatherNextNeeded(input, mara, state.nodes, CONFIG.BUILDINGS.CAMPFIRE.cost, pond);
+    }
+  } else if (!mara.hasTorch) {
+    if (canAfford(mara.inventory, CONFIG.BUILDINGS.TORCH.cost)) {
+      input.actions |= CONFIG.ACTIONS.BUILD_TORCH;
+    } else {
+      gatherNextNeeded(input, mara, state.nodes, CONFIG.BUILDINGS.TORCH.cost, pond);
+    }
+  } else if (!hasShelter) {
+    if (canAfford(mara.inventory, CONFIG.BUILDINGS.SHELTER.cost)) {
+      input.actions |= CONFIG.ACTIONS.BUILD_SHELTER;
+    } else {
+      gatherNextNeeded(input, mara, state.nodes, CONFIG.BUILDINGS.SHELTER.cost, pond);
+    }
+  } else if (mara.inventory.berries < 6) {
+    gatherNextNeeded(input, mara, state.nodes, { berries: 6 }, pond);
+  } else {
+    // Nothing urgent, just stand near fire or start pos
+    const fire = buildings.find(b => b.active && b.type === 'campfire');
+    const tx = fire ? fire.x : CONFIG.MARA_START_X;
+    const ty = fire ? fire.y : CONFIG.MARA_START_Y;
+    moveTo(input, mara, tx, ty, pond);
   }
-  if (hasFire(state) && !hasShelter(state) && canAfford(inv, BUILD.shelter)) {
-    input.actions |= 64;
-    return input;
-  }
-  // Gather: prefer what the next build still needs.
-  let want = null;
-  if (!hasFire(state)) {
-    want = inv.wood < BUILD.campfire.wood ? 0 : inv.stone < BUILD.campfire.stone ? 1 : null;
-  } else if (!hasShelter(state)) {
-    if (inv.wood < BUILD.shelter.wood) want = 0;
-    else if (inv.fiber < BUILD.shelter.fiber) want = 3;
-    else if (inv.stone < BUILD.shelter.stone) want = 1;
-  }
-  if (want === null && inv.berries < 6) want = 2;
-  const target = want !== null ? nearestNodeOf(state, want) : nearestNode(state);
-  if (target === null) {
-    input.dir = steer(state, FIELD.width / 2, FIELD.height / 2);
-    return input;
-  }
-  const d = dist(p.x, p.y, target.x, target.y);
-  if (d <= PLAYER.gatherRange - 6) {
-    input.gatherHeld = true;
-    return input;
-  }
-  input.dir = steer(state, target.x, target.y);
+
   return input;
 }
 
-/**
- * Set `world` to the named scene (start, day, night or win; any other name is start) and
- * return the screen to draw over it and the best result to show.
- */
-export { autopilot };
+function canAfford(inv, cost) {
+  for (const k in cost) {
+    if ((inv[k] || 0) < cost[k]) return false;
+  }
+  return true;
+}
 
+function gatherNextNeeded(input, mara, nodes, cost, pond) {
+  let targetType = null;
+  if ((cost.wood || 0) > mara.inventory.wood) targetType = 'pine';
+  else if ((cost.stone || 0) > mara.inventory.stone) targetType = 'rock';
+  else if ((cost.fiber || 0) > mara.inventory.fiber) targetType = 'grass';
+  else if ((cost.berries || 0) > mara.inventory.berries) targetType = 'berry';
+
+  if (!targetType) return;
+
+  // Find nearest node of that type
+  let nearestNode = null;
+  let minDist = Infinity;
+  for (const n of nodes) {
+    if (n.active && n.type === targetType && n.units > 0) {
+      const d = Math.hypot(mara.x - n.x, mara.y - n.y);
+      if (d < minDist) {
+        minDist = d;
+        nearestNode = n;
+      }
+    }
+  }
+
+  if (nearestNode) {
+    if (minDist < CONFIG.GATHER_RADIUS - 5) {
+      input.gather = true;
+      // Face the node
+      input.dx = (nearestNode.x - mara.x) / (minDist || 1) * 0.001;
+      input.dy = (nearestNode.y - mara.y) / (minDist || 1) * 0.001;
+    } else {
+      moveTo(input, mara, nearestNode.x, nearestNode.y, pond);
+    }
+  }
+}
+
+function moveTo(input, mara, tx, ty, pond) {
+  let dx = tx - mara.x;
+  let dy = ty - mara.y;
+  let dist = Math.hypot(dx, dy);
+
+  if (dist < 2) return;
+
+  // Pond avoidance
+  if (pond) {
+    const pdx = pond.x - mara.x;
+    const pdy = pond.y - mara.y;
+    const pdist = Math.hypot(pdx, pdy);
+    
+    // Projection of Mara->Pond onto Mara->Target
+    const ux = dx / dist;
+    const uy = dy / dist;
+    const proj = pdx * ux + pdy * uy;
+
+    if (proj > 0 && proj < dist) {
+      const perpX = pdx - proj * ux;
+      const perpY = pdy - proj * uy;
+      const perpDist = Math.hypot(perpX, perpY);
+
+      if (perpDist < pond.radius + mara.radius + 10) {
+        // Intersection! Aim for a tangent point.
+        const angleToPond = Math.atan2(pdy, pdx);
+        const angleToTarget = Math.atan2(dy, dx);
+        
+        // Determine which side of the pond to go around
+        let side = (angleToTarget - angleToPond);
+        while (side < -Math.PI) side += Math.PI * 2;
+        while (side > Math.PI) side -= Math.PI * 2;
+        
+        const offset = (side > 0 ? 1 : -1) * 1.1; // 1.1 radians roughly
+        const tx_alt = pond.x + Math.cos(angleToPond + offset) * (pond.radius + mara.radius + 20);
+        const ty_alt = pond.y + Math.sin(angleToPond + offset) * (pond.radius + mara.radius + 20);
+        
+        dx = tx_alt - mara.x;
+        dy = ty_alt - mara.y;
+        dist = Math.hypot(dx, dy);
+      }
+    }
+  }
+
+  input.dx = dx / dist;
+  input.dy = dy / dist;
+}
+
+/**
+ * Staging: Runs the game forward to specific points for screenshots.
+ * @param {string} name - Scene name ('start', 'day', 'night', 'win').
+ * @param {object} world - The game world object.
+ * @returns {object} - { screen, best }.
+ */
 export function stageShot(name, world) {
   world.reset();
-  const state = world.state;
-  if (name !== 'day' && name !== 'night' && name !== 'win') {
-    for (let i = 0; i < START_SECONDS / STEP; i += 1) {
-      world.step(STEP, { dir: { x: 0, y: 0 }, gatherHeld: false, actions: 0 }, true);
+  const dt = CONFIG.DT;
+  let screen = SCREENS.PLAY;
+  let best = 0;
+
+  if (name === 'start') {
+    // 5 seconds of title world
+    for (let i = 0; i < 5 * 60; i++) world.step(dt, {}, true);
+    screen = SCREENS.TITLE;
+  } else if (name === 'day') {
+    // 45 seconds of play
+    for (let i = 0; i < 45 * 60; i++) {
+      const input = autopilot(world.state);
+      world.step(dt, input);
     }
-    return { screen: SCREEN_TITLE, best: 0 };
-  }
-  if (name === 'day') {
-    for (let i = 0; i < DAY_SECONDS / STEP; i += 1) {
-      const events = world.step(STEP, autopilot(state), false);
-      if (events & (EVENT_OVER | EVENT_WIN)) break;
+    screen = SCREENS.PLAY;
+  } else if (name === 'night') {
+    // 14 seconds into the first night (Day is 75s)
+    const targetTime = 75 + 14;
+    for (let i = 0; i < targetTime * 60; i++) {
+      const input = autopilot(world.state);
+      world.step(dt, input);
     }
-    return { screen: SCREEN_PLAY, best: 0 };
-  }
-  if (name === 'night') {
-    const target = DAY_LENGTH + NIGHT_EXTRA_SECONDS;
-    for (let i = 0; i < (target + 5) / STEP; i += 1) {
-      const events = world.step(STEP, autopilot(state), false);
-      if (events & (EVENT_OVER | EVENT_WIN)) break;
-      if (state.time >= target) break;
+    screen = SCREENS.PLAY;
+  } else if (name === 'win') {
+    // Play until dawn of Day 4
+    let steps = 0;
+    while (!world.state.isGameOver && steps < 60 * 60 * 10) { // 10 min cap
+      const input = autopilot(world.state);
+      world.step(dt, input);
+      steps++;
     }
-    return { screen: SCREEN_PLAY, best: 0 };
+    screen = SCREENS.OVER;
+    best = world.state.daysSurvived;
   }
-  // win: play the whole game until the dawn of Day 4 with the shelter standing.
-  for (let i = 0; i < WIN_LIMIT_SECONDS / STEP; i += 1) {
-    const events = world.step(STEP, autopilot(state), false);
-    if (events & EVENT_WIN) break;
-    if (events & EVENT_OVER) break;
-    void EVENT_DAWN;
-    void CYCLE;
-  }
-  const over = state.over !== null;
-  return { screen: over ? SCREEN_OVER : SCREEN_PLAY, best: state.day };
+
+  return { screen, best };
 }
